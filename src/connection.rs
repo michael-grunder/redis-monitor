@@ -1,9 +1,6 @@
-use std::string::ToString;
 use std::{
     collections::HashMap,
-    convert::AsRef,
     fs,
-    io::Cursor,
     net::{IpAddr, Ipv6Addr},
     path::{Path, PathBuf},
     str::FromStr,
@@ -17,10 +14,11 @@ use redis::{
     Client, ClientTlsConfig, ConnectionAddr, IntoConnectionInfo,
     RedisConnectionInfo, TlsCertificates, Value,
 };
-use rustls::client::danger::ServerCertVerifier;
 use rustls::{
     ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName},
+    client::danger::ServerCertVerifier,
+    crypto::{WebPkiSupportedAlgorithms, aws_lc_rs},
+    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
 };
 use serde::{Deserialize, Deserializer, de};
 use tokio::{
@@ -236,29 +234,38 @@ impl std::str::FromStr for ServerAddr {
     }
 }
 
-/// A `CLUSTER SLOTS` node entry: `[host, port, id, ...]`.
-fn parse_slot_node(node: &Value) -> Result<(ServerAddr, String)> {
+/// A `CLUSTER SLOTS` node entry: `[host, port, id, ...]`. A node that does not
+/// know its endpoint sends a null or empty host, which stands for the host
+/// that was queried (`seed`).
+fn parse_slot_node(
+    node: &Value,
+    seed: &ServerAddr,
+) -> Result<(ServerAddr, String)> {
     let Value::Array(fields) = node else {
         bail!("node is not an array");
     };
-    let [
-        Value::BulkString(host),
-        Value::Int(port),
-        Value::BulkString(id),
-        ..,
-    ] = fields.as_slice()
+    let [host, Value::Int(port), Value::BulkString(id), ..] = fields.as_slice()
     else {
         bail!("node lacks host, port, and ID fields");
+    };
+    let host = match (host, seed) {
+        (Value::BulkString(host), _) if !host.is_empty() => {
+            String::from_utf8_lossy(host)
+        }
+        (Value::BulkString(_) | Value::Nil, ServerAddr::Tcp(host, ..)) => {
+            host.into()
+        }
+        _ => bail!("node has no usable host"),
     };
     let port = u16::try_from(*port)
         .ok()
         .filter(|&port| port != 0)
         .ok_or_else(|| anyhow!("node has an invalid port: {port}"))?;
-    if host.is_empty() || id.is_empty() {
-        bail!("node has an empty host or ID");
+    if id.is_empty() {
+        bail!("node has an empty ID");
     }
     Ok((
-        ServerAddr::from_tcp_addr(String::from_utf8_lossy(host), port),
+        ServerAddr::from_tcp_addr(host, port),
         String::from_utf8_lossy(id).into_owned(),
     ))
 }
@@ -281,7 +288,7 @@ impl Cluster {
                 .query_async(&mut con)
                 .await
                 .context("Failed to execute CLUSTER SLOTS")?;
-            Self::from_slots(value)
+            Self::from_slots(&value, seed)
         })
         .await
         .context("Cluster discovery timed out after 10 seconds")?
@@ -313,8 +320,9 @@ impl Cluster {
     }
 
     /// Parse `CLUSTER SLOTS`. Each slot range lists its primary, then its
-    /// replicas. Nodes must keep one address and role across ranges.
-    pub(crate) fn from_slots(value: Value) -> Result<Self> {
+    /// replicas. Nodes must keep one address and role across ranges. `seed` is
+    /// the server that sent the reply.
+    pub(crate) fn from_slots(value: &Value, seed: &ServerAddr) -> Result<Self> {
         let Value::Array(ranges) = value else {
             bail!("CLUSTER SLOTS returned a non-array response");
         };
@@ -338,7 +346,7 @@ impl Cluster {
             }
             for (position, member) in members.iter().enumerate() {
                 let (addr, id) =
-                    parse_slot_node(member).with_context(context)?;
+                    parse_slot_node(member, seed).with_context(context)?;
                 let node = ClusterNode {
                     id,
                     addr,
@@ -468,7 +476,7 @@ impl TlsConfig {
         pem: &[u8],
         path: &Path,
     ) -> Result<Vec<CertificateDer<'static>>> {
-        let certs = rustls_pemfile::certs(&mut Cursor::new(pem))
+        let certs = CertificateDer::pem_slice_iter(pem)
             .collect::<Result<Vec<_>, _>>()
             .with_context(|| {
                 format!("Failed to parse certificates in {}", path.display())
@@ -480,13 +488,9 @@ impl TlsConfig {
     }
 
     fn parse_key(pem: &[u8], path: &Path) -> Result<PrivateKeyDer<'static>> {
-        rustls_pemfile::private_key(&mut Cursor::new(pem))
-            .with_context(|| {
-                format!("Failed to parse private key in {}", path.display())
-            })?
-            .ok_or_else(|| {
-                anyhow!("No private key found in {}", path.display())
-            })
+        PrivateKeyDer::from_pem_slice(pem).with_context(|| {
+            format!("Failed to load a private key from {}", path.display())
+        })
     }
 
     fn roots(
@@ -500,19 +504,18 @@ impl TlsConfig {
             return Ok(roots);
         }
 
+        // System stores commonly hold a few unreadable or obsolete entries.
+        // Skipping those can only reject servers, so fail only when nothing
+        // usable is left.
         let native = rustls_native_certs::load_native_certs();
-        if !native.errors.is_empty() {
+        let (added, _) = roots.add_parsable_certificates(native.certs);
+        if added == 0 {
             let errors: Vec<String> =
                 native.errors.iter().map(ToString::to_string).collect();
             bail!(
-                "Failed to load some system certificates: {}",
-                errors.join("; ")
+                "No usable system certificates found; use --tls-ca to supply \
+                 a CA file {errors:?}"
             );
-        }
-        for cert in native.certs {
-            roots
-                .add(cert)
-                .context("Failed to add native certificate")?;
         }
         Ok(roots)
     }
@@ -556,13 +559,19 @@ impl TlsConfig {
             ),
         };
 
+        let provider = Arc::new(aws_lc_rs::default_provider());
+        let algorithms = provider.signature_verification_algorithms;
+        let builder = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .context("Failed to select TLS protocol versions")?;
         let builder = if insecure {
-            ClientConfig::builder()
+            builder
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerifier))
+                .with_custom_certificate_verifier(Arc::new(NoVerifier(
+                    algorithms,
+                )))
         } else {
-            ClientConfig::builder()
-                .with_root_certificates(Self::roots(ca_certs)?)
+            builder.with_root_certificates(Self::roots(ca_certs)?)
         };
         let config = match client_auth {
             Some((certs, key)) => builder
@@ -594,8 +603,10 @@ impl TlsConfig {
     }
 }
 
+/// Accepts any certificate, for `--insecure`. The provider's algorithms are
+/// still advertised, since servers pick a certificate and signature from them.
 #[derive(Debug)]
-struct NoVerifier;
+struct NoVerifier(WebPkiSupportedAlgorithms);
 
 impl ServerCertVerifier for NoVerifier {
     fn verify_server_cert(
@@ -630,12 +641,7 @@ impl ServerCertVerifier for NoVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        vec![
-            rustls::SignatureScheme::RSA_PKCS1_SHA256,
-            rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-            rustls::SignatureScheme::RSA_PSS_SHA256,
-            rustls::SignatureScheme::ED25519,
-        ]
+        self.0.supported_schemes()
     }
 }
 
@@ -653,6 +659,27 @@ mod tests {
             assert!(error.contains("together"), "{error}");
         }
         assert!(super::TlsConfig::new(true, None, None, None).is_ok());
+    }
+
+    /// Servers may hold only a P-384, P-521, or RSA-SHA512 certificate, so
+    /// `--insecure` must offer everything the crypto provider supports.
+    #[test]
+    fn insecure_mode_advertises_all_provider_signature_schemes() {
+        use rustls::{SignatureScheme, client::danger::ServerCertVerifier};
+
+        let schemes = super::NoVerifier(
+            super::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
+        )
+        .supported_verify_schemes();
+        for scheme in [
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ECDSA_NISTP384_SHA384,
+            SignatureScheme::RSA_PSS_SHA512,
+            SignatureScheme::ED25519,
+        ] {
+            assert!(schemes.contains(&scheme), "{scheme:?}");
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use redis::Value;
-use redis_monitor::commands::{Command, Lookup};
+use redis_monitor::commands::Lookup;
 
 pub fn reply() -> Value {
     fn convert(value: serde_json::Value) -> Value {
@@ -27,7 +27,7 @@ pub fn reply() -> Value {
 }
 
 pub fn lookup() -> Lookup {
-    Command::from_reply(&reply()).unwrap().into()
+    Lookup::from_reply(&reply()).unwrap()
 }
 
 pub struct Case {

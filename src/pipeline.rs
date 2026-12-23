@@ -22,8 +22,7 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use bytes::{Buf, Bytes, BytesMut};
 use rand::{RngExt, rngs::ThreadRng};
-use redis::aio::ConnectionManager;
-use redis_monitor::commands::{self, Command};
+use redis_monitor::commands;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, ReadBuf},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
@@ -45,6 +44,9 @@ pub const OUTPUT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 const OUTPUT_BATCH_CAPACITY: usize = 1024;
 const OUTPUT_IMMEDIATE_CAPACITY: usize = 16_384;
 const READ_CHUNK: usize = 64 * 1024;
+/// A read buffer that grew beyond this for a large record is released once the
+/// record has been consumed.
+const MAX_IDLE_READ_BUFFER: usize = 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `eprintln!` with a `[WARNING]` prefix.
@@ -118,6 +120,7 @@ pub fn print_final_stats() {
 
 /// Reports invalid records on stderr, at most `LIMIT` per reporting tick
 /// across all sources, so a stream of garbage cannot flood stderr.
+#[derive(Default)]
 struct InvalidReports {
     reported: AtomicU32,
     suppressed: AtomicU64,
@@ -517,18 +520,18 @@ impl Producer {
     }
 
     /// Frame, filter, and format complete records at the start of `buf`,
-    /// whose first newline is at `first_nl`, appending output to `out`.
-    /// Returns `None` when no record fits the limits.
+    /// whose first newline is at `first_nl`, appending output to `out`. Stops
+    /// after `max_accepted` formatted records or about `max_bytes` of input,
+    /// but always consumes at least one record.
     fn scan(
         &mut self,
         buf: &[u8],
         first_nl: usize,
-        max_records: usize,
+        max_accepted: usize,
         max_bytes: usize,
         out: &mut Vec<u8>,
-    ) -> Option<Scan> {
+    ) -> Scan {
         let mut start = 0;
-        let mut records = 0;
         let mut accepted = 0;
         // Reused across records borrowing this read buffer. Dropped after the
         // scan so neither decoded values nor pathological argument counts are
@@ -536,12 +539,9 @@ impl Producer {
         let mut scratch = Scratch::default();
         let mut next_nl = Some(first_nl);
 
-        while records < max_records {
-            let Some(nl) = next_nl else {
-                break;
-            };
+        while let Some(nl) = next_nl {
             let wire_end = nl + 1;
-            if records > 0 && wire_end > max_bytes {
+            if start > 0 && wire_end > max_bytes {
                 break;
             }
 
@@ -576,17 +576,16 @@ impl Producer {
             }
 
             start = wire_end;
-            records += 1;
-            if wire_end >= max_bytes {
+            if accepted >= max_accepted || wire_end >= max_bytes {
                 break;
             }
             next_nl = memchr::memchr(b'\n', &buf[start..]).map(|nl| nl + start);
         }
 
-        (records > 0).then_some(Scan {
+        Scan {
             end: start,
             accepted,
-        })
+        }
     }
 
     /// Send every complete record in `buf`. `searched` is how many leading
@@ -605,21 +604,16 @@ impl Producer {
                 return Ok(());
             };
             *searched = 0;
-            if self.sender.remaining_records() == 0 {
-                self.sender.flush().await?;
-            }
 
             let max_bytes = self.sender.config.bytes;
             let mut out = Vec::with_capacity(buf.len().min(max_bytes));
-            let Some(scan) = self.scan(
+            let scan = self.scan(
                 &buf[..],
                 first_nl,
                 self.sender.remaining_records(),
                 max_bytes,
                 &mut out,
-            ) else {
-                return Ok(());
-            };
+            );
             buf.advance(scan.end);
 
             if let Some(stats) = &mut self.command_stats {
@@ -658,10 +652,7 @@ impl Producer {
                 return self.finish(StreamExit::Shutdown).await;
             }
 
-            // Guarantee a reasonably sized read: when the buffer is exactly
-            // full, `BytesMut` would otherwise offer only a few bytes of spare
-            // capacity.
-            buf.reserve(READ_CHUNK);
+            prepare_read(&mut buf);
             let read = async {
                 match reader.read_buf(&mut buf).await {
                     Ok(0) => false,
@@ -713,6 +704,19 @@ impl Producer {
 impl Drop for Producer {
     fn drop(&mut self) {
         self.stats.fold();
+    }
+}
+
+/// Guarantee room for a reasonably sized read: when the buffer is exactly full,
+/// `BytesMut` would otherwise offer only a few bytes of spare capacity. Also
+/// replaces a buffer that an unusually large record left oversized.
+fn prepare_read(buf: &mut BytesMut) {
+    // Reserving first reclaims consumed space, revealing the real capacity.
+    buf.reserve(READ_CHUNK);
+    if buf.capacity() > MAX_IDLE_READ_BUFFER && buf.len() < READ_CHUNK {
+        let mut smaller = BytesMut::with_capacity(2 * READ_CHUNK);
+        smaller.extend_from_slice(buf);
+        *buf = smaller;
     }
 }
 
@@ -879,7 +883,7 @@ pub async fn run_monitor(
             }
             Err(e) => {
                 if backoff.retries == 0 {
-                    eprintln!("{} Error connecting {e}", producer.source);
+                    eprintln!("{} Error connecting: {e:#}", producer.source);
                 }
             }
         }
@@ -908,15 +912,15 @@ async fn load_cmds(
     let addr = &mon.address;
     let load = async {
         let client = connection::client(addr, &mon.auth, mon.tls.as_deref())?;
-        let mut manager: ConnectionManager = client
-            .get_connection_manager()
+        let mut con = client
+            .get_multiplexed_async_connection()
             .await
             .context("Failed to open async connection")?;
-        Command::load(&mut manager).await
+        commands::Lookup::load(&mut con).await
     };
 
     match tokio::time::timeout(CONNECT_TIMEOUT, load).await {
-        Ok(Ok(commands)) => Some(commands.into()),
+        Ok(Ok(commands)) => Some(commands),
         Ok(Err(err)) => {
             eprintln!(
                 "{addr} failed to load COMMAND metadata ({effect}): {err:#}"
@@ -955,14 +959,22 @@ fn write_output(
     out: &mut impl Write,
     mut header: Option<&[u8]>,
     mut stats: Option<StatsReporter>,
+    invalid: &InvalidReports,
 ) -> Result<()> {
     const DRAIN_MAX: usize = 16;
+    const HOUSEKEEPING: Duration = Duration::from_secs(1);
 
     let mut last = Instant::now();
-    'outer: while let Ok(first) = rx.recv() {
-        let drained =
-            std::iter::once(first).chain(rx.try_iter().take(DRAIN_MAX - 1));
-        for message in drained {
+    'outer: loop {
+        // Wake up without output too: a source producing only invalid records
+        // sends no batches, but its reports must still be rate-limited.
+        let first = match rx.recv_timeout(HOUSEKEEPING) {
+            Ok(message) => Some(message),
+            Err(flume::RecvTimeoutError::Timeout) => None,
+            Err(flume::RecvTimeoutError::Disconnected) => break,
+        };
+        let idle = first.is_none();
+        for message in first.into_iter().chain(rx.try_iter()).take(DRAIN_MAX) {
             match message {
                 IoMessage::Preamble(text) => eprintln!("{text}"),
                 IoMessage::Batch(batch) => {
@@ -975,16 +987,16 @@ fn write_output(
             }
         }
 
-        if let Some(stats) = &mut stats {
+        if let Some(stats) = stats.as_mut().filter(|_| !idle) {
             stats.report_if_due();
         }
 
-        if last.elapsed() >= Duration::from_secs(1) {
+        if last.elapsed() >= HOUSEKEEPING {
             let (curr, tot) = IO_STATS.fold();
             if curr > 0 {
                 warn!("backpressure stalls (curr: {curr}, total: {tot})");
             }
-            INVALID.tick();
+            invalid.tick();
             last = Instant::now();
         }
 
@@ -993,7 +1005,7 @@ fn write_output(
         }
     }
 
-    INVALID.tick();
+    invalid.tick();
     out.flush()?;
     Ok(())
 }
@@ -1030,7 +1042,8 @@ pub fn start_output(
             let stdout = std::io::stdout();
             let mut out =
                 std::io::BufWriter::with_capacity(1 << 20, stdout.lock());
-            let result = write_output(&rx, &mut out, header.as_deref(), stats);
+            let result =
+                write_output(&rx, &mut out, header.as_deref(), stats, &INVALID);
 
             // If output stopped early, make sure no source keeps waiting on
             // it: dropping the receiver releases queued byte-budget permits
@@ -1281,6 +1294,23 @@ pub mod tests {
     }
 
     #[test]
+    fn read_buffer_shrinks_after_a_large_record_and_keeps_the_rest() {
+        let large = 4 * MAX_IDLE_READ_BUFFER;
+        let mut buf = BytesMut::from(vec![b'x'; large].as_slice());
+        buf.extend_from_slice(b"partial");
+
+        // Still accumulating a large record: keep the buffer.
+        prepare_read(&mut buf);
+        assert!(buf.capacity() >= large);
+
+        buf.advance(large);
+        prepare_read(&mut buf);
+        assert_eq!(buf, &b"partial"[..]);
+        assert!(buf.capacity() >= READ_CHUNK);
+        assert!(buf.capacity() <= MAX_IDLE_READ_BUFFER);
+    }
+
+    #[test]
     fn scan_strips_framing_and_counts_rejections() {
         let (io, _rx) = test_io(4, 1024);
         let mut producer = producer(io, BatchConfig::new(false));
@@ -1298,15 +1328,13 @@ pub mod tests {
                       1.0 [0 127.0.0.1:1] \"GET\" \"user:3\"\n";
         let mut out = Vec::new();
 
-        let scan = producer
-            .scan(
-                input,
-                memchr::memchr(b'\n', input).unwrap(),
-                usize::MAX,
-                usize::MAX,
-                &mut out,
-            )
-            .unwrap();
+        let scan = producer.scan(
+            input,
+            memchr::memchr(b'\n', input).unwrap(),
+            usize::MAX,
+            usize::MAX,
+            &mut out,
+        );
 
         assert_eq!(scan.end, input.len());
         assert_eq!(scan.accepted, 2);
@@ -1321,15 +1349,39 @@ pub mod tests {
     }
 
     #[test]
+    fn record_limit_counts_accepted_records_only() {
+        let (io, _rx) = test_io(4, 1024);
+        let mut producer = producer(io, BatchConfig::new(true));
+        producer.filter = LineFilter::new(
+            None,
+            Filter::for_command(vec!["get".parse().unwrap()]).unwrap(),
+            Filter::new(Vec::new()).unwrap(),
+            commands::Filter::default(),
+        );
+        let rejected = "1.0 [0 lua] \"SET\" \"k\" \"v\"\n".repeat(100);
+        let accepted = "1.0 [0 lua] \"GET\" \"k\"\n";
+        let input = format!("{rejected}{accepted}{accepted}");
+        let first_nl = input.find('\n').unwrap();
+        let mut out = Vec::new();
+
+        let scan =
+            producer.scan(input.as_bytes(), first_nl, 1, usize::MAX, &mut out);
+
+        assert_eq!(scan.accepted, 1);
+        assert_eq!(scan.end, rejected.len() + accepted.len());
+        assert_eq!(out, accepted.as_bytes());
+    }
+
+    #[test]
     fn standalone_ok_reply_is_skipped_without_filters() {
         let (io, _rx) = test_io(4, 1024);
         let mut producer = producer(io, BatchConfig::new(false));
         let mut out = Vec::new();
 
-        let scan = producer.scan(b"OK\n", 2, 64, 1024, &mut out).unwrap();
+        let scan = producer.scan(b"OK\n", 2, 64, 1024, &mut out);
 
         assert_eq!((scan.end, scan.accepted), (3, 0));
-        assert!(out.is_empty());
+        assert_eq!(out, b"");
     }
 
     #[test]
@@ -1342,7 +1394,7 @@ pub mod tests {
         let input = b"PONG\n1.000000 [0 127.0.0.1:1] \"PING\"\n";
         let mut out = Vec::new();
 
-        let scan = producer.scan(input, 4, 64, 1024, &mut out).unwrap();
+        let scan = producer.scan(input, 4, 64, 1024, &mut out);
 
         assert_eq!(scan.accepted, 1);
         assert_eq!(out, b"\"PING\"\n");
@@ -1608,11 +1660,35 @@ pub mod tests {
         tx.send(IoMessage::Shutdown).unwrap();
         let mut out = TestOutput::default();
 
-        write_output(&rx, &mut out, Some(b"header\n"), None).unwrap();
+        write_output(&rx, &mut out, Some(b"header\n"), None, &INVALID).unwrap();
 
         assert_eq!(out.data, b"header\na\nb\n");
         // Everything was queued together, so only the final flush happens.
         assert_eq!(out.flushes, 1);
+    }
+
+    #[test]
+    fn invalid_record_reports_reset_without_any_output() {
+        let (tx, rx) = flume::bounded(1);
+        let invalid = InvalidReports::default();
+        invalid.suppressed.store(1, Ordering::Relaxed);
+
+        std::thread::scope(|scope| {
+            let output = scope.spawn(|| {
+                let mut out = TestOutput::default();
+                write_output(&rx, &mut out, None, None, &invalid)
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while invalid.suppressed.load(Ordering::Relaxed) > 0
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let suppressed = invalid.suppressed.load(Ordering::Relaxed);
+            drop(tx);
+            output.join().unwrap().unwrap();
+            assert_eq!(suppressed, 0, "reports were never reset");
+        });
     }
 
     /// Output whose reader has gone away, like stdout piped into `head`.
@@ -1634,8 +1710,8 @@ pub mod tests {
         tx.send(IoMessage::Batch(test_batch(b"a\n"))).unwrap();
         tx.send(IoMessage::Batch(test_batch(b"b\n"))).unwrap();
 
-        let error =
-            write_output(&rx, &mut ClosedOutput, None, None).unwrap_err();
+        let error = write_output(&rx, &mut ClosedOutput, None, None, &INVALID)
+            .unwrap_err();
 
         assert!(is_broken_pipe(&error));
         assert_eq!(rx.len(), 1, "the loop must stop at the first failure");

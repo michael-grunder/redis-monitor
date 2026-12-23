@@ -197,6 +197,14 @@ impl Metadata {
                 keys.current = migrate_keys(args)?;
                 return Ok(keys);
             }
+            // Groups and consumers may be named STREAMS, so Redis 8.8 marks the
+            // keyword specs of these commands incomplete.
+            if self.name.eq_ignore_ascii_case("xread")
+                || self.name.eq_ignore_ascii_case("xreadgroup")
+            {
+                keys.current = stream_keys(args)?;
+                return Ok(keys);
+            }
             // STORE/STOREDIST can themselves be destination key names; a plain
             // keyword search would misinterpret them. Last destination wins.
             let geo_start = if self.name.eq_ignore_ascii_case("georadius") {
@@ -455,6 +463,31 @@ fn migrate_keys<A: AsRef<[u8]>>(args: &[A]) -> Result<KeyRange> {
         }
     }
     KeyRange::new(2, 1, 1, args.len())
+}
+
+/// The first half of the arguments after `STREAMS`; the rest are IDs.
+fn stream_keys<A: AsRef<[u8]>>(args: &[A]) -> Result<KeyRange> {
+    let mut i = 0;
+    while let Some(token) = args.get(i).map(AsRef::as_ref) {
+        i += 1;
+        if token.eq_ignore_ascii_case(b"STREAMS") {
+            let rest = args.len() - i;
+            if rest == 0 || !rest.is_multiple_of(2) {
+                return Err(KeyError::InvalidArguments);
+            }
+            return KeyRange::new(i, rest / 2, 1, args.len());
+        }
+        // Skip option values, which may themselves be spelled STREAMS.
+        if token.eq_ignore_ascii_case(b"GROUP") {
+            i += 2;
+        } else if [b"COUNT".as_slice(), b"BLOCK", b"CLAIM"]
+            .iter()
+            .any(|option| token.eq_ignore_ascii_case(option))
+        {
+            i += 1;
+        }
+    }
+    Err(KeyError::InvalidArguments)
 }
 
 fn geo_keys<A: AsRef<[u8]>>(

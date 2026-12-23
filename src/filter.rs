@@ -126,14 +126,6 @@ pub struct Filter {
     has_excludes: bool,
 }
 
-impl TryFrom<Vec<FilterPattern>> for Filter {
-    type Error = anyhow::Error;
-
-    fn try_from(patterns: Vec<FilterPattern>) -> Result<Self> {
-        Self::new(patterns)
-    }
-}
-
 impl Filter {
     pub const fn is_empty(&self) -> bool {
         !self.has_includes && !self.has_excludes
@@ -218,10 +210,10 @@ impl Filter {
         included
     }
 
-    #[inline]
     /// Match the command name alone: position 0 of the arguments. This is
     /// the per-record path for unindexed `--filter` patterns, so it avoids
     /// the general iterator.
+    #[inline]
     pub fn matches(&self, command: &[u8]) -> bool {
         if self.is_empty() {
             return true;
@@ -348,7 +340,7 @@ impl fmt::Debug for Matchers {
 
 /// Every per-record filter: database, command names and positional
 /// arguments, command flags/categories, keys, clients, and recorded time.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LineFilter {
     empty: bool,
     db: Option<u64>,
@@ -356,19 +348,6 @@ pub struct LineFilter {
     names: Filter,
     keys: Filter,
     flags: commands::Filter,
-}
-
-impl fmt::Debug for LineFilter {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LineFilter")
-            .field("empty", &self.empty)
-            .field("db", &self.db)
-            .field("prefix", &self.prefix)
-            .field("names", &self.names)
-            .field("keys", &self.keys)
-            .field("flags", &self.flags)
-            .finish()
-    }
 }
 
 impl LineFilter {

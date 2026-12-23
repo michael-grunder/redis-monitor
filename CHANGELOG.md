@@ -54,6 +54,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- Parse `COMMAND` replies directly into `commands::Lookup`: replace the
+  intermediate `commands::Command` type with `Lookup::load` and
+  `Lookup::from_reply`.
+- Move command-line options out of `main.rs` into their own module.
+- With `--batch`, count only accepted records toward the 64-record batch limit,
+  so a selective filter no longer splits each read into many small scans.
+- Drop the unmaintained `rustls-pemfile` dependency and the `redis`
+  `connection-manager` feature.
+
 - Make default JSON, PHP, and CSV output the field selection
   `%t %d %ca %C %a`, and default plain output the format `%t [%d %ca] %l`,
   instead of separate serializers. Output is byte-for-byte unchanged. Write
@@ -145,6 +154,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Tests/CI
 
+- Cover read-buffer release, invalid-record report resets, accepted-record batch
+  limits, advertised TLS signature schemes, cluster nodes without a host, and
+  stream reads with incomplete key specs.
+- Run the parser benchmark for a single round under `cargo test --all-targets`,
+  which previously spent about three minutes timing an unoptimized build.
+
 - Cover filtered structured records keeping their own decoded arguments,
   memoized argument decoding, pipelined and failing handshakes, oversized
   handshake replies, config file parsing, and command-name filter agreement.
@@ -210,6 +225,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   improvements.
 
 ### Fixed
+
+- Connect with `--tls --insecure` to servers whose certificates need signature
+  schemes such as ECDSA P-384, which were not offered in the handshake.
+- Skip unusable certificates in the system trust store instead of refusing to
+  start; fail only when none are usable.
+- Discover clusters that report an empty or null node host (a new single-node
+  cluster, or `cluster-preferred-endpoint-type unknown-endpoint`) by using the
+  host that was queried.
+- Match `XREAD` and `XREADGROUP` with `--key-filter` on Redis 8.8 and later,
+  whose metadata marks their key specs incomplete; they were always rejected.
+- Release read buffers over 1 MiB once a large record has been consumed; they
+  were kept for the life of the connection.
+- Resume invalid-record reports every second when a stream contains only invalid
+  records; they previously stopped after the first 10.
+- Include the underlying cause in connection error messages.
 
 - Bound MONITOR handshake replies to 4 KiB; a server sending an endless line
   previously grew the reply buffer without limit.

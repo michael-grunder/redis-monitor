@@ -267,8 +267,12 @@ mod tests {
         )
     }
 
+    fn from_slots(value: &Value) -> Result<Cluster> {
+        Cluster::from_slots(value, &ServerAddr::from_tcp_addr("seed", 6379))
+    }
+
     fn cluster(nodes: &[(&str, u16)]) -> Cluster {
-        Cluster::from_slots(Value::Array(vec![slot(nodes)])).unwrap()
+        from_slots(&Value::Array(vec![slot(nodes)])).unwrap()
     }
 
     fn group(nodes: &[(&str, u16)], replicas: bool) -> ClusterGroup {
@@ -404,13 +408,35 @@ mod tests {
         let monitors = group.monitors();
         assert_eq!(monitors.len(), 2);
         assert!(monitors.iter().all(|m| m.name.as_deref() == Some("cache")));
-        group.cluster = Cluster::from_slots(Value::Array(vec![
+        group.cluster = from_slots(&Value::Array(vec![
             slot(&[("a", 1), ("b", 2)]),
             slot(&[("a", 1), ("c", 3)]),
         ]))
         .unwrap();
         assert_eq!(group.monitors().len(), 3);
         assert!(group.overlaps(&super::tests::group(&[("a", 1)], false)));
+    }
+
+    #[test]
+    fn nodes_without_an_endpoint_use_the_queried_host() {
+        for host in [Value::Nil, Value::BulkString(Vec::new())] {
+            let reply = Value::Array(vec![Value::Array(vec![
+                Value::Int(0),
+                Value::Int(16383),
+                Value::Array(vec![
+                    host,
+                    Value::Int(7000),
+                    Value::BulkString(b"a".to_vec()),
+                ]),
+            ])]);
+            assert_eq!(
+                from_slots(&reply).unwrap().nodes()[0].addr,
+                ServerAddr::from_tcp_addr("seed", 7000)
+            );
+            // A socket path is not a host other nodes can be reached on.
+            let socket = ServerAddr::from_path("/tmp/redis.sock");
+            assert!(Cluster::from_slots(&reply, &socket).is_err());
+        }
     }
 
     #[test]
@@ -426,7 +452,7 @@ mod tests {
             Value::Array(vec![slot(&[("a", 1)]), slot(&[("b", 1)])]),
             Value::Array(vec![slot(&[("a", 1), ("b", 2)]), slot(&[("b", 2)])]),
         ] {
-            assert!(Cluster::from_slots(value).is_err());
+            assert!(from_slots(&value).is_err());
         }
         for (start, end) in [(-1, 10), (2, 1), (0, 16384)] {
             let Value::Array(mut fields) = slot(&[("a", 1)]) else {
@@ -435,8 +461,7 @@ mod tests {
             fields[0] = Value::Int(start);
             fields[1] = Value::Int(end);
             assert!(
-                Cluster::from_slots(Value::Array(vec![Value::Array(fields)]))
-                    .is_err()
+                from_slots(&Value::Array(vec![Value::Array(fields)])).is_err()
             );
         }
     }

@@ -89,7 +89,8 @@ CA bundle, and `--tls-cert` plus `--tls-key` (which must be given together)
 supply a client certificate and private key. Without `--tls-ca`, TLS uses the
 system trust store. `--insecure` disables server certificate verification but
 still presents a configured client certificate. TLS files and the trust store
-are loaded and validated once at startup, and the same settings apply to
+are loaded and validated once at startup (unusable system certificates are
+skipped, and it is an error if none remain), and the same settings apply to
 MONITOR, cluster discovery, and `COMMAND` metadata connections. `AUTH` and
 `MONITOR` are pipelined in one round trip; handshake replies longer than 4 KiB
 are rejected.
@@ -168,7 +169,9 @@ This prevents accumulating blocked generations of connections. Monitoring does
 not recover records missed before a new connection is established, and there is
 still no global timestamp ordering or exactly-once guarantee across topology
 changes. Discovery follows nodes reported by `CLUSTER SLOTS`; primaries without
-assigned slots are not included.
+assigned slots are not included. Nodes reported with an empty or null host (for
+example with `cluster-preferred-endpoint-type unknown-endpoint`) are reached at
+the host that answered the query.
 
 Use CLI `--format` to control plain output or select structured fields. Config
 entries accept the same connection keys as the CLI options (`user`, `pass`,
@@ -563,12 +566,12 @@ Unknown escape sequences are preserved literally.
 ## Command key discovery (library)
 
 The `redis_monitor::commands` module resolves decoded command arguments to a
-borrowed iterator of key bytes. Load `Command::load(&mut connection).await?` once
-per server and convert its result into a `Lookup`. `Command::from_reply` also
-accepts a saved `redis::Value` reply for offline use.
+borrowed iterator of key bytes. Call `Lookup::load(&mut connection).await?` once
+per server. `Lookup::from_reply` accepts a saved `redis::Value` reply for offline
+use.
 
 ```rust,ignore
-let lookup: redis_monitor::commands::Lookup = commands.into();
+let lookup = redis_monitor::commands::Lookup::load(&mut connection).await?;
 // The command name is separate; args contains arguments 1..N.
 let args: &[&[u8]] = &[b"first", b"value", b"second", b"other value"];
 let keys = lookup.keys(b"MSET", args)?;
@@ -583,8 +586,8 @@ keys and overlapping specs are retained. Since keys can be interleaved with
 values, the result is an iterator rather than a contiguous slice.
 
 Discovery supports index/keyword searches, ranges, key counts, and legacy
-fixed-position metadata. `SORT`, `SORT_RO`, `MIGRATE`, and the writable
-`GEORADIUS` variants have local grammar handling. `not_key` arguments such as
+fixed-position metadata. `SORT`, `SORT_RO`, `MIGRATE`, `XREAD`, `XREADGROUP`, and
+the writable `GEORADIUS` variants have local grammar handling. `not_key` arguments such as
 sharded pub/sub channels are excluded. SORT's data-dependent BY/GET expansions
 are not argument keys and cannot be discovered from the argument array.
 Unknown commands, unsupported/incomplete module specs, and legacy `movablekeys`

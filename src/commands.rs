@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use bitflags::bitflags;
-use redis::{self, aio::ConnectionManager};
+use redis::aio::ConnectionLike;
 
 mod keys;
 pub use keys::{KeyError, Keys};
@@ -33,19 +33,6 @@ struct CiBytes([u8]);
 
 #[derive(Debug, Clone)]
 pub struct Lookup(HashSet<Metadata>);
-
-#[derive(Debug)]
-pub struct Command {
-    name: String,
-    subcommands: HashSet<Self>,
-    arity: i64,
-    flags: Flags,
-    first_key: i64,
-    last_key: i64,
-    step_count: i64,
-    categories: Categories,
-    key_specs: Vec<KeySpec>,
-}
 
 #[derive(Debug, Clone)]
 pub struct KeySpec {
@@ -135,20 +122,6 @@ impl Hash for Metadata {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         CiBytes::new(self.name.as_bytes()).hash(state);
-    }
-}
-
-impl PartialEq for Command {
-    fn eq(&self, other: &Self) -> bool {
-        self.name == other.name
-    }
-}
-
-impl Eq for Command {}
-
-impl Hash for Command {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.name.hash(state);
     }
 }
 
@@ -391,280 +364,206 @@ impl Filter {
     }
 }
 
-impl Command {
-    /// Union of the recognized names; unknown names are ignored so newer
-    /// servers remain usable.
-    fn parse_mask<'a, I, T>(it: I) -> T
-    where
-        I: IntoIterator<Item = &'a str>,
-        T: bitflags::Flags + FromStr<Err = ()>,
-    {
-        it.into_iter()
-            .filter_map(|s| s.parse::<T>().ok())
-            .fold(T::empty(), T::union)
-    }
+/// Union of the recognized names; unknown names are ignored so newer servers
+/// remain usable.
+fn parse_mask<T>(names: &[redis::Value]) -> T
+where
+    T: bitflags::Flags + FromStr<Err = ()>,
+{
+    names
+        .iter()
+        .filter_map(|v| value_to_str(v)?.parse::<T>().ok())
+        .fold(T::empty(), T::union)
+}
 
-    fn iter_simplestring(arr: &[redis::Value]) -> impl Iterator<Item = &str> {
-        arr.iter().filter_map(|v| match v {
-            redis::Value::SimpleString(s) => Some(s.as_str()),
-            redis::Value::BulkString(bytes) => std::str::from_utf8(bytes).ok(),
-            _ => None,
+fn value_to_str(value: &redis::Value) -> Option<&str> {
+    match value {
+        redis::Value::SimpleString(s) => Some(s.as_str()),
+        redis::Value::BulkString(bytes) => std::str::from_utf8(bytes).ok(),
+        _ => None,
+    }
+}
+
+fn value_to_i64(value: &redis::Value) -> Option<i64> {
+    match value {
+        redis::Value::Int(x) => Some(*x),
+        _ => value_to_str(value)?.parse().ok(),
+    }
+}
+
+fn value_as_sequence(value: &redis::Value) -> Option<&[redis::Value]> {
+    match value {
+        redis::Value::Array(values) | redis::Value::Set(values) => Some(values),
+        _ => None,
+    }
+}
+
+/// Find a map entry by case-insensitive name. RESP2 represents maps as
+/// alternating key/value arrays; RESP3 uses maps.
+fn lookup_field<'a>(
+    value: &'a redis::Value,
+    key: &str,
+) -> Option<&'a redis::Value> {
+    let matches = |name: &redis::Value| {
+        value_to_str(name).is_some_and(|name| name.eq_ignore_ascii_case(key))
+    };
+    match value {
+        redis::Value::Array(arr) => arr
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .find_map(|[name, value]| matches(name).then_some(value)),
+        redis::Value::Map(pairs) => pairs
+            .iter()
+            .find_map(|(name, value)| matches(name).then_some(value)),
+        _ => None,
+    }
+}
+
+/// The lowercased `type` and the `spec` map of a key-spec search step.
+fn typed_spec(value: &redis::Value) -> Option<(String, &redis::Value)> {
+    let ty = value_to_str(lookup_field(value, "type")?)?;
+    Some((ty.to_ascii_lowercase(), lookup_field(value, "spec")?))
+}
+
+fn int_field(spec: &redis::Value, key: &str) -> Option<i64> {
+    value_to_i64(lookup_field(spec, key)?)
+}
+
+impl KeySpec {
+    /// A spec that cannot be resolved, making key discovery fail explicitly.
+    const UNKNOWN: Self = Self {
+        flags: KeySpecFlags::empty(),
+        begin_search: BeginSearch::Unknown,
+        find_keys: FindKeys::Unknown,
+    };
+
+    fn parse_all(value: Option<&redis::Value>) -> Vec<Self> {
+        value.map_or_else(Vec::new, |value| {
+            value_as_sequence(value).map_or_else(
+                // Never drop an unrecognized spec: that would claim
+                // completeness.
+                || vec![Self::UNKNOWN],
+                |specs| specs.iter().map(Self::parse).collect(),
+            )
         })
     }
 
-    fn value_to_str(value: &redis::Value) -> Option<&str> {
-        match value {
-            redis::Value::SimpleString(s) => Some(s.as_str()),
-            redis::Value::BulkString(bytes) => std::str::from_utf8(bytes).ok(),
-            _ => None,
-        }
-    }
-
-    fn value_to_i64(value: &redis::Value) -> Option<i64> {
-        match value {
-            redis::Value::Int(x) => Some(*x),
-            redis::Value::SimpleString(s) => s.parse().ok(),
-            redis::Value::BulkString(bytes) => {
-                std::str::from_utf8(bytes).ok()?.parse().ok()
-            }
-            _ => None,
-        }
-    }
-
-    fn value_as_sequence(value: &redis::Value) -> Option<&[redis::Value]> {
-        match value {
-            redis::Value::Array(values) | redis::Value::Set(values) => {
-                Some(values)
-            }
-            _ => None,
-        }
-    }
-
-    // RESP2 represents maps as alternating key/value arrays; RESP3 uses maps.
-    fn lookup_field<'a>(
-        value: &'a redis::Value,
-        key: &str,
-    ) -> Option<&'a redis::Value> {
-        match value {
-            redis::Value::Array(arr) => {
-                arr.as_chunks::<2>().0.iter().find_map(|pair| {
-                    Self::value_to_str(&pair[0])
-                        .filter(|name| name.eq_ignore_ascii_case(key))
-                        .map(|_| &pair[1])
-                })
-            }
-            redis::Value::Map(pairs) => {
-                pairs.iter().find_map(|(name, value)| {
-                    Self::value_to_str(name)
-                        .filter(|name| name.eq_ignore_ascii_case(key))
-                        .map(|_| value)
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn parse_key_specs(value: Option<&redis::Value>) -> Vec<KeySpec> {
-        match value {
-            Some(redis::Value::Array(specs) | redis::Value::Set(specs)) => {
-                specs.iter().map(Self::parse_key_spec).collect()
-            }
-            None => Vec::new(),
-            // Never drop an unrecognized spec: that would claim completeness.
-            Some(_) => vec![Self::parse_key_spec(&redis::Value::Nil)],
-        }
-    }
-
-    fn parse_key_spec(value: &redis::Value) -> KeySpec {
-        let Some(values) = Self::lookup_field(value, "flags")
-            .and_then(Self::value_as_sequence)
-            .filter(|values| {
-                values.iter().all(|v| Self::value_to_str(v).is_some())
-            })
+    fn parse(value: &redis::Value) -> Self {
+        let Some(flags) = lookup_field(value, "flags")
+            .and_then(value_as_sequence)
+            .filter(|flags| flags.iter().all(|v| value_to_str(v).is_some()))
         else {
-            return KeySpec {
-                flags: KeySpecFlags::empty(),
-                begin_search: BeginSearch::Unknown,
-                find_keys: FindKeys::Unknown,
-            };
+            return Self::UNKNOWN;
         };
-        let flags = Self::parse_mask(Self::iter_simplestring(values));
-
-        let begin_search = Self::lookup_field(value, "begin_search")
-            .map_or(BeginSearch::Unknown, Self::parse_begin_search);
-
-        let find_keys = Self::lookup_field(value, "find_keys")
-            .map_or(FindKeys::Unknown, Self::parse_find_keys);
-
-        KeySpec {
-            flags,
-            begin_search,
-            find_keys,
+        Self {
+            flags: parse_mask(flags),
+            begin_search: lookup_field(value, "begin_search")
+                .and_then(BeginSearch::parse)
+                .unwrap_or(BeginSearch::Unknown),
+            find_keys: lookup_field(value, "find_keys")
+                .and_then(FindKeys::parse)
+                .unwrap_or(FindKeys::Unknown),
         }
     }
+}
 
-    fn parse_begin_search(value: &redis::Value) -> BeginSearch {
-        let ty = Self::lookup_field(value, "type")
-            .and_then(Self::value_to_str)
-            .map(str::to_ascii_lowercase);
-
-        match ty.as_deref() {
-            Some("index") => {
-                let spec = Self::lookup_field(value, "spec");
-                if let Some(spec) = spec
-                    && let Some(index) = Self::lookup_field(spec, "index")
-                        .and_then(Self::value_to_i64)
-                {
-                    return BeginSearch::Index { index };
-                }
-                BeginSearch::Unknown
-            }
-            Some("keyword") => {
-                let spec = Self::lookup_field(value, "spec");
-                if let Some(spec) = spec
-                    && let (Some(keyword), Some(start_from)) = (
-                        Self::lookup_field(spec, "keyword")
-                            .and_then(Self::value_to_str),
-                        Self::lookup_field(spec, "startfrom")
-                            .and_then(Self::value_to_i64),
-                    )
-                {
-                    return BeginSearch::Keyword {
-                        keyword: keyword.to_string(),
-                        start_from,
-                    };
-                }
-                BeginSearch::Unknown
-            }
-            _ => BeginSearch::Unknown,
+impl BeginSearch {
+    fn parse(value: &redis::Value) -> Option<Self> {
+        let (ty, spec) = typed_spec(value)?;
+        match ty.as_str() {
+            "index" => Some(Self::Index {
+                index: int_field(spec, "index")?,
+            }),
+            "keyword" => Some(Self::Keyword {
+                keyword: value_to_str(lookup_field(spec, "keyword")?)?.into(),
+                start_from: int_field(spec, "startfrom")?,
+            }),
+            _ => None,
         }
     }
+}
 
-    fn parse_find_keys(value: &redis::Value) -> FindKeys {
-        let ty = Self::lookup_field(value, "type")
-            .and_then(Self::value_to_str)
-            .map(str::to_ascii_lowercase);
-
-        match ty.as_deref() {
-            Some("range") => {
-                let spec = Self::lookup_field(value, "spec");
-                if let Some(spec) = spec
-                    && let (Some(last_key), Some(key_step), Some(limit)) = (
-                        Self::lookup_field(spec, "lastkey")
-                            .and_then(Self::value_to_i64),
-                        Self::lookup_field(spec, "keystep")
-                            .and_then(Self::value_to_i64),
-                        Self::lookup_field(spec, "limit")
-                            .and_then(Self::value_to_i64),
-                    )
-                {
-                    return FindKeys::Range {
-                        last_key,
-                        key_step,
-                        limit,
-                    };
-                }
-                FindKeys::Unknown
-            }
-            Some("keynum") => {
-                let spec = Self::lookup_field(value, "spec");
-                if let Some(spec) = spec
-                    && let (Some(keynum_idx), Some(first_key), Some(key_step)) = (
-                        Self::lookup_field(spec, "keynumidx")
-                            .and_then(Self::value_to_i64),
-                        Self::lookup_field(spec, "firstkey")
-                            .and_then(Self::value_to_i64),
-                        Self::lookup_field(spec, "keystep")
-                            .and_then(Self::value_to_i64),
-                    )
-                {
-                    return FindKeys::Keynum {
-                        keynum_idx,
-                        first_key,
-                        key_step,
-                    };
-                }
-                FindKeys::Unknown
-            }
-            _ => FindKeys::Unknown,
+impl FindKeys {
+    fn parse(value: &redis::Value) -> Option<Self> {
+        let (ty, spec) = typed_spec(value)?;
+        match ty.as_str() {
+            "range" => Some(Self::Range {
+                last_key: int_field(spec, "lastkey")?,
+                key_step: int_field(spec, "keystep")?,
+                limit: int_field(spec, "limit")?,
+            }),
+            "keynum" => Some(Self::Keynum {
+                keynum_idx: int_field(spec, "keynumidx")?,
+                first_key: int_field(spec, "firstkey")?,
+                key_step: int_field(spec, "keystep")?,
+            }),
+            _ => None,
         }
     }
+}
 
-    fn from_redis_values(values: &[redis::Value]) -> Option<Self> {
-        if values.len() < 6 {
-            return None;
-        }
-
-        let name = match &values[0] {
-            redis::Value::BulkString(bytes) => {
-                String::from_utf8(bytes.clone()).ok()?
-            }
-            redis::Value::SimpleString(s) => s.clone(),
-            _ => return None,
-        };
-
-        let arity = match &values[1] {
-            redis::Value::Int(x) => *x,
-            _ => return None,
-        };
-        let first_key = match &values[3] {
-            redis::Value::Int(x) => *x,
-            _ => return None,
-        };
-        let last_key = match &values[4] {
-            redis::Value::Int(x) => *x,
-            _ => return None,
-        };
-        let step_count = match &values[5] {
-            redis::Value::Int(x) => *x,
-            _ => return None,
-        };
-
-        let flags = match &values[2] {
-            redis::Value::Array(a) | redis::Value::Set(a) => {
-                Self::parse_mask(Self::iter_simplestring(a))
-            }
-            _ => return None,
-        };
-
-        let categories = match values.get(6) {
-            Some(redis::Value::Array(a) | redis::Value::Set(a)) => {
-                Self::parse_mask(Self::iter_simplestring(a))
-            }
-            _ => Categories::empty(),
-        };
-
-        let key_specs = Self::parse_key_specs(values.get(8));
-
-        let subcommands = match values.get(9) {
-            None => HashSet::new(),
-            Some(redis::Value::Array(rows) | redis::Value::Set(rows)) => rows
-                .iter()
-                .map(|row| {
-                    Self::from_redis_values(Self::value_as_sequence(row)?)
-                })
-                .collect::<Option<HashSet<_>>>()?,
-            Some(_) => return None,
-        };
-
-        Some(Self {
+impl Metadata {
+    /// Parse one `COMMAND` row, or `None` if it is malformed.
+    fn parse(row: &redis::Value) -> Option<Self> {
+        let [
             name,
-            subcommands,
             arity,
             flags,
             first_key,
             last_key,
             step_count,
-            categories,
-            key_specs,
+            rest @ ..,
+        ] = value_as_sequence(row)?
+        else {
+            return None;
+        };
+        let int = |value: &redis::Value| match value {
+            redis::Value::Int(n) => Some(*n),
+            _ => None,
+        };
+        let subcommands = match rest.get(3) {
+            None => Lookup(HashSet::new()),
+            Some(rows) => {
+                let rows = value_as_sequence(rows)?.iter();
+                Lookup(rows.map(Self::parse_subcommand).collect::<Option<_>>()?)
+            }
+        };
+
+        Some(Self {
+            name: value_to_str(name)?.to_owned(),
+            arity: int(arity)?,
+            subcommands,
+            flags: parse_mask(value_as_sequence(flags)?),
+            categories: rest
+                .first()
+                .and_then(value_as_sequence)
+                .map_or(Categories::empty(), parse_mask),
+            first_key: int(first_key)?,
+            last_key: int(last_key)?,
+            step_count: int(step_count)?,
+            // rest[1] holds command tips, which are not used.
+            key_specs: KeySpec::parse_all(rest.get(2)),
         })
     }
 
+    /// Subcommands are named `container|subcommand`; keep the last part,
+    /// which is how they appear as arguments.
+    fn parse_subcommand(row: &redis::Value) -> Option<Self> {
+        let mut metadata = Self::parse(row)?;
+        if let Some(separator) = metadata.name.rfind('|') {
+            metadata.name.drain(..=separator);
+        }
+        Some(metadata)
+    }
+}
+
+impl Lookup {
     /// Fetch the server command table.
     ///
     /// # Errors
     /// Returns the underlying connection/query error or invalid metadata error.
-    pub async fn load(con: &mut ConnectionManager) -> Result<HashSet<Self>> {
+    pub async fn load(con: &mut impl ConnectionLike) -> Result<Self> {
         let reply: redis::Value = redis::cmd("COMMAND")
             .query_async(con)
             .await
@@ -676,54 +575,20 @@ impl Command {
     ///
     /// # Errors
     /// Returns an error for malformed command rows, including subcommands.
-    pub fn from_reply(reply: &redis::Value) -> Result<HashSet<Self>> {
-        let rows = Self::value_as_sequence(reply)
-            .ok_or_else(|| anyhow!("COMMAND reply is not an array"))?;
-        rows.iter()
+    pub fn from_reply(reply: &redis::Value) -> Result<Self> {
+        value_as_sequence(reply)
+            .ok_or_else(|| anyhow!("COMMAND reply is not an array"))?
+            .iter()
             .enumerate()
             .map(|(index, row)| {
-                Self::value_as_sequence(row)
-                    .and_then(Self::from_redis_values)
-                    .ok_or_else(|| {
-                        anyhow!("Invalid COMMAND metadata at row {index}")
-                    })
+                Metadata::parse(row).ok_or_else(|| {
+                    anyhow!("Invalid COMMAND metadata at row {index}")
+                })
             })
-            .collect()
+            .collect::<Result<_>>()
+            .map(Self)
     }
-}
 
-impl From<HashSet<Command>> for Lookup {
-    fn from(commands: HashSet<Command>) -> Self {
-        Self::from_commands(commands, false)
-    }
-}
-
-impl Lookup {
-    fn from_commands(commands: HashSet<Command>, subcommands: bool) -> Self {
-        let mut set = HashSet::new();
-        for cmd in commands {
-            let metadata = Metadata {
-                name: cmd.name,
-                arity: cmd.arity,
-                subcommands: Self::from_commands(cmd.subcommands, true),
-                flags: cmd.flags,
-                categories: cmd.categories,
-                first_key: cmd.first_key,
-                last_key: cmd.last_key,
-                step_count: cmd.step_count,
-                key_specs: cmd.key_specs,
-            };
-            let mut metadata = metadata;
-            if subcommands && let Some(separator) = metadata.name.rfind('|') {
-                metadata.name.drain(..=separator);
-            }
-            set.insert(metadata);
-        }
-        Self(set)
-    }
-}
-
-impl Lookup {
     #[inline]
     #[must_use]
     pub fn get(&self, cmd: &str) -> Option<&Metadata> {
@@ -790,19 +655,17 @@ mod tests {
 
     #[test]
     fn lookup_ignores_ascii_case_for_bytes() {
-        let lookup: Lookup =
-            super::Command::from_reply(&redis::Value::Array(vec![
-                redis::Value::Array(vec![
-                    redis::Value::BulkString(b"get".to_vec()),
-                    redis::Value::Int(2),
-                    redis::Value::Array(vec![]),
-                    redis::Value::Int(1),
-                    redis::Value::Int(1),
-                    redis::Value::Int(1),
-                ]),
-            ]))
-            .unwrap()
-            .into();
+        let lookup = Lookup::from_reply(&redis::Value::Array(vec![
+            redis::Value::Array(vec![
+                redis::Value::BulkString(b"get".to_vec()),
+                redis::Value::Int(2),
+                redis::Value::Array(vec![]),
+                redis::Value::Int(1),
+                redis::Value::Int(1),
+                redis::Value::Int(1),
+            ]),
+        ]))
+        .unwrap();
         for name in [b"get".as_slice(), b"GET", b"gEt"] {
             assert_eq!(lookup.get_bytes(name).unwrap().name, "get");
         }

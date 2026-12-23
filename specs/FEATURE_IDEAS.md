@@ -86,7 +86,7 @@ and slow consumers; measure enabled and disabled overhead separately.
 ## 3. Saved command metadata for offline analysis
 
 **Current gap.** `run_stdin` rejects `--key-filter` and `--flags` because it has
-no server metadata. The library already has `Command::from_reply` for offline
+no server metadata. The library already has `Lookup::from_reply` for offline
 metadata parsing, and tests use a saved command fixture.
 
 **Proposed first version.** Add a command to export a server's command metadata

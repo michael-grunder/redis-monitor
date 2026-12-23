@@ -1,7 +1,7 @@
 mod common;
 
 use redis::Value;
-use redis_monitor::commands::{Command, KeyError, Lookup};
+use redis_monitor::commands::{KeyError, Lookup};
 use std::borrow::Cow;
 
 #[test]
@@ -107,8 +107,7 @@ fn resp3_maps_and_sets_match_resp2_arrays() {
             other => other,
         }
     }
-    let lookup: Lookup =
-        Command::from_reply(&maps(common::reply())).unwrap().into();
+    let lookup = Lookup::from_reply(&maps(common::reply())).unwrap();
     for case in common::cases() {
         assert_eq!(
             lookup
@@ -117,6 +116,52 @@ fn resp3_maps_and_sets_match_resp2_arrays() {
                 .collect::<Vec<_>>(),
             case.keys
         );
+    }
+}
+
+/// Redis 8.8 marks the XREAD and XREADGROUP key specs incomplete.
+#[test]
+fn stream_reads_do_not_depend_on_complete_key_specs() {
+    fn mark_incomplete(value: &mut Value) {
+        let Value::Array(values) = value else { return };
+        let name = Value::BulkString(b"flags".to_vec());
+        if let Some(index) = values.iter().position(|v| *v == name)
+            && let Some(Value::Array(flags)) = values.get_mut(index + 1)
+        {
+            flags.push(Value::BulkString(b"incomplete".to_vec()));
+        }
+        values.iter_mut().for_each(mark_incomplete);
+    }
+    let mut reply = common::reply();
+    mark_incomplete(&mut reply);
+    let lookup = Lookup::from_reply(&reply).unwrap();
+    assert_eq!(
+        lookup.keys(b"get", &[b"a".as_slice()]).unwrap_err(),
+        KeyError::UnsupportedSpec
+    );
+    let case = |command, args: &[&'static [u8]], keys: &[&'static [u8]]| {
+        common::Case {
+            command,
+            args: args.to_vec(),
+            keys: keys.to_vec(),
+        }
+    };
+    for case in [
+        case("xread", &[b"BLOCK", b"0", b"streams", b"a", b"$"], &[b"a"]),
+        case(
+            "XREADGROUP",
+            &[
+                b"GROUP", b"STREAMS", b"c", b"STREAMS", b"a", b"b", b">", b">",
+            ],
+            &[b"a", b"b"],
+        ),
+        case("xread", &[b"STREAMS", b"STREAMS", b"0"], &[b"STREAMS"]),
+    ] {
+        let keys: Vec<_> = lookup
+            .keys(case.command.as_bytes(), &case.args)
+            .unwrap()
+            .collect();
+        assert_eq!(keys, case.keys, "{:?}", case.args);
     }
 }
 
@@ -131,8 +176,7 @@ fn legacy_metadata_and_malformed_replies() {
         };
         fields.truncate(6); // Redis before ACL categories and key specs.
     }
-    let lookup: Lookup =
-        Command::from_reply(&Value::Array(rows)).unwrap().into();
+    let lookup = Lookup::from_reply(&Value::Array(rows)).unwrap();
     assert_eq!(
         lookup
             .keys(b"mset", &[b"a".as_slice(), b"v", b"b", b"v"])
@@ -158,7 +202,7 @@ fn legacy_metadata_and_malformed_replies() {
         Value::Array(vec![Value::Nil]),
         Value::Array(vec![Value::Array(vec![])]),
     ] {
-        assert!(Command::from_reply(&value).is_err());
+        assert!(Lookup::from_reply(&value).is_err());
     }
 }
 
@@ -169,8 +213,8 @@ async fn compare_live_command_getkeys() {
         std::env::var("KEY_TEST_REDIS_URL").expect("set KEY_TEST_REDIS_URL");
     for protocol in ["", "?protocol=resp3"] {
         let client = redis::Client::open(format!("{url}{protocol}")).unwrap();
-        let mut con = client.get_connection_manager().await.unwrap();
-        let lookup: Lookup = Command::load(&mut con).await.unwrap().into();
+        let mut con = client.get_multiplexed_async_connection().await.unwrap();
+        let lookup = Lookup::load(&mut con).await.unwrap();
         for case in common::cases() {
             let actual: Vec<_> = lookup
                 .keys(case.command.as_bytes(), &case.args)
@@ -222,10 +266,8 @@ fn malformed_specs_are_not_silently_discarded() {
     ] {
         let mut row = fields.clone();
         row[8] = broken;
-        let lookup: Lookup =
-            Command::from_reply(&Value::Array(vec![Value::Array(row)]))
-                .unwrap()
-                .into();
+        let lookup =
+            Lookup::from_reply(&Value::Array(vec![Value::Array(row)])).unwrap();
         assert_eq!(
             lookup.keys(b"get", &[b"a".as_slice()]).unwrap_err(),
             KeyError::UnsupportedSpec
@@ -236,10 +278,8 @@ fn malformed_specs_are_not_silently_discarded() {
         unreachable!()
     };
     specs.push(Value::Nil); // A known key followed by an unknown spec is not complete.
-    let lookup: Lookup =
-        Command::from_reply(&Value::Array(vec![Value::Array(row)]))
-            .unwrap()
-            .into();
+    let lookup =
+        Lookup::from_reply(&Value::Array(vec![Value::Array(row)])).unwrap();
     assert_eq!(
         lookup.keys(b"get", &[b"a".as_slice()]).unwrap_err(),
         KeyError::UnsupportedSpec
